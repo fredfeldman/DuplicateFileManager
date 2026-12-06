@@ -4,14 +4,15 @@ Duplicate File Manager is a Windows WPF application for finding exact duplicate 
 
 ## Features
 
-- Native Windows folder selection with a persistent scan root.
+- Native Windows folder selection with a persistent scan root, and **Rescan** to scan it again.
 - Exact duplicate detection using file size, a fast first-and-last-chunk fingerprint, and final SHA-256 confirmation.
-- Bounded parallel hashing for faster scans.
-- Expandable duplicate groups with file paths, sizes, modified dates, and removal selection.
+- Bounded parallel hashing for faster scans. Files that are in use or unreadable are skipped and counted; Windows system files are ignored.
+- Hard-link awareness: hard links to the same file count as one copy, are marked **Hard link**, and are not counted as space to reclaim.
+- Duplicate groups with file locations, sizes, modified dates, protection status, and removal selection. Columns sort by value.
 - Cooperative scan cancellation that preserves the previous completed results.
-- Naming protection for Whisparr, Radarr, or Sonarr managed files.
+- Naming protection for Whisparr, Radarr, or Sonarr managed files, using the service's naming settings and library folders. The first installed provider is picked on first run, and changing the provider re-applies protection without rescanning.
 - Configurable `config.xml` paths for all three naming-rule providers.
-- Explicit confirmation before permanently deleting selected files.
+- Safe removal: at least one copy of each group must be kept, files that changed since the scan are left alone, failures are reported, and the list updates afterwards.
 
 ## Requirements
 
@@ -32,8 +33,10 @@ dotnet run --project .\DuplicateFileManager.Wpf\DuplicateFileManager.Wpf.csproj
 1. Select a naming-protection provider from the sidebar, or choose `No naming protection`.
 2. Open **Settings** if Whisparr, Radarr, or Sonarr uses a nonstandard `config.xml` location.
 3. Select **Choose folder and scan** and choose the root directory.
-4. Review the duplicate groups. Files recognized as managed by the selected provider are not selected for removal automatically.
+4. Review the duplicate groups. The newest copy in each group is kept, and files recognized as managed by the selected provider are not selected for removal automatically. If the provider can't be reached, the scan still runs and the status line says why no files were protected.
 5. Select unwanted copies and choose **Remove selected**. Deletion is permanent after confirmation.
+
+Planned features are listed in [ROADMAP.md](ROADMAP.md).
 
 The selected scan root, naming provider, and provider config paths are saved under `%LOCALAPPDATA%\DuplicateFileManager\settings.json`.
 
