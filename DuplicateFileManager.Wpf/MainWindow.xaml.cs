@@ -12,6 +12,8 @@ using System.Xml.Linq;
 using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 
 namespace DuplicateFileManager.Wpf;
 
@@ -40,7 +42,7 @@ public partial class MainWindow : Window
             string.IsNullOrWhiteSpace(settings.WhisparrConfigPath) ? AppConfigLocations.Default.WhisparrConfigPath : settings.WhisparrConfigPath,
             string.IsNullOrWhiteSpace(settings.RadarrConfigPath) ? AppConfigLocations.Default.RadarrConfigPath : settings.RadarrConfigPath,
             string.IsNullOrWhiteSpace(settings.SonarrConfigPath) ? AppConfigLocations.Default.SonarrConfigPath : settings.SonarrConfigPath);
-        NamingProviderSelector.SelectedValue = settings.NamingProvider ?? NamingProvider.Whisparr.ToString();
+        NamingProviderSelector.SelectedValue = settings.NamingProvider ?? DetectInstalledProvider(configLocations).ToString();
         if (savedRootFolder is not null)
         {
             SidebarRootText.Text = savedRootFolder;
@@ -48,6 +50,9 @@ public partial class MainWindow : Window
         }
         RescanButton.IsEnabled = savedRootFolder is not null;
     }
+
+    private static NamingProvider DetectInstalledProvider(AppConfigLocations locations) =>
+        new[] { NamingProvider.Radarr, NamingProvider.Sonarr, NamingProvider.Whisparr }.FirstOrDefault(provider => File.Exists(locations.GetPath(provider)), NamingProvider.None);
 
     protected override void OnClosing(CancelEventArgs eventArgs)
     {
@@ -80,11 +85,46 @@ public partial class MainWindow : Window
         await ScanFolderAsync(savedRootFolder);
     }
 
-    private void NamingProviderSelector_SelectionChanged(object sender, SelectionChangedEventArgs eventArgs)
+    private async void NamingProviderSelector_SelectionChanged(object sender, SelectionChangedEventArgs eventArgs)
     {
-        if (IsLoaded)
+        if (!IsLoaded)
         {
-            TrySaveSettings();
+            return;
+        }
+
+        TrySaveSettings();
+        if (DuplicateGroups.Count > 0)
+        {
+            await ReapplyProtectionAsync();
+        }
+    }
+
+    private async Task ReapplyProtectionAsync()
+    {
+        scanCancellation = new CancellationTokenSource();
+        var cancellationToken = scanCancellation.Token;
+        SetScanning(true);
+        try
+        {
+            StatusText.Text = "Loading naming rules...";
+            var namingRules = await LoadNamingRulesAsync(SelectedNamingProvider, cancellationToken);
+            var groups = DuplicateGroups.Select(group =>
+            {
+                ApplyProtection(group.Files, namingRules);
+                return DuplicateGroup.Create(group.Files);
+            }).OfType<DuplicateGroup>().ToList();
+            ShowGroups(groups);
+            StatusText.Text = $"Protection updated and suggested selections reset. {DescribeProtection(namingRules)}";
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText.Text = "Stopped. Protection still reflects the previous provider.";
+        }
+        finally
+        {
+            SetScanning(false);
+            scanCancellation.Dispose();
+            scanCancellation = null;
         }
     }
 
@@ -215,7 +255,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private NamingProvider SelectedNamingProvider => Enum.TryParse<NamingProvider>(NamingProviderSelector.SelectedValue?.ToString(), out var provider) ? provider : NamingProvider.Whisparr;
+    private NamingProvider SelectedNamingProvider => Enum.TryParse<NamingProvider>(NamingProviderSelector.SelectedValue?.ToString(), out var provider) ? provider : NamingProvider.None;
 
     private bool TrySaveSettings()
     {
@@ -283,28 +323,38 @@ public partial class MainWindow : Window
 
     private static DuplicateGroup? CreateGroup(List<HashedFile> hashedFiles, string rootFolder, NamingRules namingRules)
     {
-        var sortedFiles = hashedFiles.OrderByDescending(entry => entry.File.LastWriteTimeUtc).ToList();
-        var keptPhysicalId = sortedFiles[0].PhysicalId;
-        var fileItems = sortedFiles.Select((entry, fileIndex) =>
+        var fileItems = hashedFiles.OrderByDescending(entry => entry.File.LastWriteTimeUtc).Select(entry =>
         {
             var file = entry.File;
-            var isManaged = IsManagedFile(file, namingRules);
+            var relativeDirectory = Path.GetRelativePath(rootFolder, file.DirectoryName ?? rootFolder);
             return new DuplicateFile
             {
                 FullPath = file.FullName,
                 Name = file.Name,
-                Directory = Path.GetRelativePath(rootFolder, file.DirectoryName ?? rootFolder),
+                Directory = relativeDirectory == "." ? "(scan root)" : relativeDirectory,
                 Length = file.Length,
                 LastWriteTimeUtc = file.LastWriteTimeUtc,
                 PhysicalId = entry.PhysicalId,
                 SizeText = FormatBytes(file.Length),
                 ModifiedText = file.LastWriteTime.ToString("d"),
-                ProtectionProvider = isManaged ? namingRules.ProviderName : null,
-                // A hard link to the copy being kept shares its data, so deleting it frees nothing.
-                IsSelected = fileIndex > 0 && !isManaged && !string.Equals(entry.PhysicalId, keptPhysicalId, StringComparison.OrdinalIgnoreCase),
             };
         }).ToList();
+        ApplyProtection(fileItems, namingRules);
         return DuplicateGroup.Create(fileItems);
+    }
+
+    /// <summary>Marks managed files and pre-selects every other copy except the first (newest) one.</summary>
+    private static void ApplyProtection(List<DuplicateFile> files, NamingRules namingRules)
+    {
+        var keptPhysicalId = files[0].PhysicalId;
+        for (var index = 0; index < files.Count; index++)
+        {
+            var file = files[index];
+            var isManaged = IsManagedFile(file.FullPath, namingRules);
+            file.ProtectionProvider = isManaged ? namingRules.ProviderName : null;
+            // A hard link to the copy being kept shares its data, so deleting it frees nothing.
+            file.IsSelected = index > 0 && !isManaged && !string.Equals(file.PhysicalId, keptPhysicalId, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     private static bool TryReadFile<T>(Func<T> read, [MaybeNullWhen(false)] out T value)
@@ -453,7 +503,7 @@ public partial class MainWindow : Window
         return await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
     }
 
-    private static bool IsManagedFile(FileInfo file, NamingRules rules)
+    private static bool IsManagedFile(string fullPath, NamingRules rules)
     {
         if (!rules.Enabled)
         {
@@ -462,12 +512,12 @@ public partial class MainWindow : Window
 
         // When the service reports library folders this PC can see, only files inside them count as managed.
         // Otherwise fall back to the file name alone, which protects more files rather than fewer.
-        if (rules.RootFolders.Count > 0 && !rules.RootFolders.Any(root => file.FullName.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+        if (rules.RootFolders.Count > 0 && !rules.RootFolders.Any(root => fullPath.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }
 
-        var name = Path.GetFileNameWithoutExtension(file.Name);
+        var name = Path.GetFileNameWithoutExtension(fullPath);
         return rules.Provider switch
         {
             NamingProvider.Radarr => MatchesConfiguredName(name, rules.StandardMovieFormat, MoviePattern),
@@ -490,6 +540,18 @@ public partial class MainWindow : Window
 
     private static bool GetBoolean(JsonElement rules, string propertyName) => rules.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.True;
     private static string GetString(JsonElement rules, string propertyName) => rules.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : string.Empty;
+
+    private void FileGrid_PreviewMouseWheel(object sender, MouseWheelEventArgs eventArgs)
+    {
+        // The file list sits inside the page's list and would otherwise swallow every wheel event.
+        if (eventArgs.Handled || VisualTreeHelper.GetParent((DependencyObject)sender) is not UIElement parent)
+        {
+            return;
+        }
+
+        eventArgs.Handled = true;
+        parent.RaiseEvent(new MouseWheelEventArgs(eventArgs.MouseDevice, eventArgs.Timestamp, eventArgs.Delta) { RoutedEvent = MouseWheelEvent, Source = sender });
+    }
 
     private void RemoveButton_Click(object sender, RoutedEventArgs eventArgs)
     {
@@ -637,7 +699,7 @@ public sealed class DuplicateFile
     public required string PhysicalId { get; init; }
     public required string SizeText { get; init; }
     public required string ModifiedText { get; init; }
-    public string? ProtectionProvider { get; init; }
+    public string? ProtectionProvider { get; set; }
     public bool IsHardLink { get; set; }
     public string ProtectionStatus => ProtectionProvider is not null ? $"{ProtectionProvider} managed" : IsHardLink ? "Hard link" : "Review copy";
     public bool IsSelected { get; set; }
@@ -666,5 +728,5 @@ public sealed record NamingRules(NamingProvider Provider, bool Enabled, string? 
 
 public sealed record ScanSettings(string RootFolder, string? NamingProvider, string? WhisparrConfigPath, string? RadarrConfigPath, string? SonarrConfigPath)
 {
-    public static ScanSettings Default { get; } = new(string.Empty, nameof(DuplicateFileManager.Wpf.NamingProvider.Whisparr), null, null, null);
+    public static ScanSettings Default { get; } = new(string.Empty, null, null, null, null);
 }

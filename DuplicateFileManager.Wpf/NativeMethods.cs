@@ -23,6 +23,20 @@ internal static class NativeMethods
         public uint FileIndexLow;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileIdInformation
+    {
+        public ulong VolumeSerialNumber;
+        public ulong FileIdLow;
+        public ulong FileIdHigh;
+    }
+
+    private const int FileIdInfoClass = 18;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass, out FileIdInformation information, uint bufferSize);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle file, out ByHandleFileInformation information);
@@ -36,6 +50,12 @@ internal static class NativeMethods
         if (!GetFileInformationByHandle(file, out var information) || information.NumberOfLinks < 2)
         {
             return null;
+        }
+
+        // ReFS file ids are 128-bit; the 64-bit index above can collide there, so prefer the full id when available.
+        if (GetFileInformationByHandleEx(file, FileIdInfoClass, out var fileId, (uint)Marshal.SizeOf<FileIdInformation>()))
+        {
+            return $"hardlink:{fileId.VolumeSerialNumber:X16}:{fileId.FileIdHigh:X16}{fileId.FileIdLow:X16}";
         }
 
         return $"hardlink:{information.VolumeSerialNumber:X8}:{information.FileIndexHigh:X8}{information.FileIndexLow:X8}";
