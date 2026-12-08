@@ -191,6 +191,7 @@ public partial class MainWindow : Window
         ChangeRootButton.IsEnabled = !isScanning;
         RescanButton.IsEnabled = !isScanning && savedRootFolder is not null;
         RemoveButton.IsEnabled = !isScanning;
+        HardLinkButton.IsEnabled = !isScanning;
         SettingsButton.IsEnabled = !isScanning;
         NamingProviderSelector.IsEnabled = !isScanning;
         ScanProgress.Visibility = isScanning ? Visibility.Visible : Visibility.Collapsed;
@@ -208,6 +209,27 @@ public partial class MainWindow : Window
 
         GroupCountText.Text = $"{DuplicateGroups.Count} group{(DuplicateGroups.Count == 1 ? string.Empty : "s")}";
         PotentialText.Text = FormatBytes(DuplicateGroups.Sum(group => group.ReclaimBytes));
+
+        // Offer hard links only when some group has separate copies that share a volume that supports them.
+        var volumes = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        HardLinkButton.Visibility = DuplicateGroups.Any(group => group.Files
+                .GroupBy(file => GetHardLinkVolume(file.FullPath, volumes), StringComparer.OrdinalIgnoreCase)
+                .Any(sameVolume => sameVolume.Key is not null && sameVolume.Select(file => file.PhysicalId).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1))
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    /// <summary>Looks up the hard-link volume of a file's folder, remembering answers so a large result set stays quick.</summary>
+    private static string? GetHardLinkVolume(string fullPath, Dictionary<string, string?> cache)
+    {
+        var directory = Path.GetDirectoryName(fullPath) ?? fullPath;
+        if (!cache.TryGetValue(directory, out var volume))
+        {
+            volume = NativeMethods.TryGetHardLinkVolume(directory);
+            cache[directory] = volume;
+        }
+
+        return volume;
     }
 
     private static string DescribeProtection(NamingRules rules) => rules.Provider == NamingProvider.None
@@ -554,22 +576,175 @@ public partial class MainWindow : Window
         parent.RaiseEvent(new MouseWheelEventArgs(eventArgs.MouseDevice, eventArgs.Timestamp, eventArgs.Delta) { RoutedEvent = MouseWheelEvent, Source = sender });
     }
 
-    private void RemoveButton_Click(object sender, RoutedEventArgs eventArgs)
+    /// <summary>
+    /// Returns the groups with ticked copies, or null (after telling the user why) when nothing is ticked or
+    /// some group has every copy ticked and so nothing left to keep.
+    /// </summary>
+    private List<DuplicateGroup>? GetGroupsWithSelection(string action)
     {
         var groupsWithSelection = DuplicateGroups.Where(group => group.Files.Any(file => file.IsSelected)).ToList();
-        var selectedCount = groupsWithSelection.Sum(group => group.Files.Count(file => file.IsSelected));
-        if (selectedCount == 0)
+        if (groupsWithSelection.Count == 0)
         {
-            MessageBox.Show(this, "Select one or more duplicate copies to remove.", "Nothing selected", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
+            MessageBox.Show(this, $"Select one or more duplicate copies to {action}.", "Nothing selected", MessageBoxButton.OK, MessageBoxImage.Information);
+            return null;
         }
 
         var fullySelected = groupsWithSelection.Where(group => group.Files.All(file => file.IsSelected)).Select(group => group.Name).ToList();
         if (fullySelected.Count > 0)
         {
             MessageBox.Show(this, $"Every copy is selected in {fullySelected.Count} group{(fullySelected.Count == 1 ? string.Empty : "s")}:\n\n{FormatList(fullySelected)}\n\nLeave at least one copy unticked in each group.", "Keep one copy", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return null;
+        }
+
+        return groupsWithSelection;
+    }
+
+    private void HardLinkButton_Click(object sender, RoutedEventArgs eventArgs)
+    {
+        if (GetGroupsWithSelection("replace with hard links") is not { } groupsWithSelection)
+        {
             return;
         }
+
+        // Pair each ticked copy with the first kept copy on the same link-capable volume; others are left alone.
+        var volumes = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        var plan = new List<(DuplicateGroup Group, DuplicateFile File, DuplicateFile Target)>();
+        var selectedCount = 0;
+        foreach (var group in groupsWithSelection)
+        {
+            var kept = group.Files.Where(file => !file.IsSelected).ToList();
+            foreach (var file in group.Files.Where(file => file.IsSelected))
+            {
+                selectedCount++;
+                var volume = GetHardLinkVolume(file.FullPath, volumes);
+                var target = volume is null ? null : kept.FirstOrDefault(candidate => string.Equals(GetHardLinkVolume(candidate.FullPath, volumes), volume, StringComparison.OrdinalIgnoreCase));
+                if (target is not null && !string.Equals(target.PhysicalId, file.PhysicalId, StringComparison.OrdinalIgnoreCase))
+                {
+                    plan.Add((group, file, target));
+                }
+            }
+        }
+
+        var skippedCount = selectedCount - plan.Count;
+        if (plan.Count == 0)
+        {
+            MessageBox.Show(this, $"None of the selected files can be replaced with a hard link. A hard link needs a kept copy on the same drive, and a drive that supports hard links (such as NTFS).", "Replace with hard links", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var message = $"Replace {plan.Count} selected file{(plan.Count == 1 ? string.Empty : "s")} with hard links to a kept copy?\n\n"
+            + "Every path keeps working and the space of each separate copy is freed. Linked paths share one copy of the data, so changing the file through any of them changes all of them."
+            + (skippedCount > 0 ? $"\n\n{skippedCount} other selected file{(skippedCount == 1 ? " has" : "s have")} no kept copy on the same drive, or {(skippedCount == 1 ? "is" : "are")} on a drive without hard links, and will be left alone." : string.Empty);
+        if (MessageBox.Show(this, message, "Replace with hard links", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        var reclaimBefore = DuplicateGroups.Sum(group => group.ReclaimBytes);
+        var linked = 0;
+        var problems = new List<string>();
+        foreach (var (group, file, target) in plan)
+        {
+            if (!IsUnchangedSinceScan(target))
+            {
+                problems.Add($"{file.FullPath}: the kept copy {target.FullPath} changed since the scan, so this file was left alone.");
+                continue;
+            }
+
+            if (!IsUnchangedSinceScan(file))
+            {
+                problems.Add($"{file.FullPath}: changed since the scan, so it was left alone.");
+                continue;
+            }
+
+            try
+            {
+                ReplaceWithHardLink(file.FullPath, target.FullPath);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                problems.Add($"{file.FullPath}: {exception.Message}");
+                continue;
+            }
+
+            // The file is now the same data as the kept copy: give both (and the kept copy's existing links) one id.
+            var oldTargetId = target.PhysicalId;
+            var linkId = TryReadHardLinkId(target.FullPath) ?? $"linked:{oldTargetId}";
+            foreach (var sameData in group.Files.Where(other => string.Equals(other.PhysicalId, oldTargetId, StringComparison.OrdinalIgnoreCase)))
+            {
+                sameData.PhysicalId = linkId;
+            }
+
+            group.Files[group.Files.IndexOf(file)] = new DuplicateFile
+            {
+                FullPath = file.FullPath,
+                Name = file.Name,
+                Directory = file.Directory,
+                Length = target.Length,
+                LastWriteTimeUtc = target.LastWriteTimeUtc,
+                PhysicalId = linkId,
+                SizeText = target.SizeText,
+                ModifiedText = target.ModifiedText,
+                ProtectionProvider = file.ProtectionProvider,
+            };
+            linked++;
+        }
+
+        var remainingGroups = DuplicateGroups
+            .Select(group => DuplicateGroup.Create(group.Files.ToList()))
+            .OfType<DuplicateGroup>()
+            .ToList();
+        ShowGroups(remainingGroups);
+
+        var freed = reclaimBefore - DuplicateGroups.Sum(group => group.ReclaimBytes);
+        StatusText.Text = $"Replaced {linked} file{(linked == 1 ? string.Empty : "s")} with hard links, freeing {FormatBytes(freed)}."
+            + (problems.Count > 0 ? $" {problems.Count} could not be replaced." : string.Empty);
+        if (problems.Count > 0)
+        {
+            MessageBox.Show(this, FormatList(problems), "Some files were not replaced", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>
+    /// Makes <paramref name="path"/> a hard link to <paramref name="targetPath"/>. The link is made under a temporary
+    /// name first and then renamed over the file in one step, so the path never goes missing if something fails.
+    /// </summary>
+    private static void ReplaceWithHardLink(string path, string targetPath)
+    {
+        var temporaryPath = Path.Combine(Path.GetDirectoryName(path)!, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.dfm-link");
+        NativeMethods.CreateHardLink(temporaryPath, targetPath);
+        try
+        {
+            File.Move(temporaryPath, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(temporaryPath); } catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+    }
+
+    private static string? TryReadHardLinkId(string path)
+    {
+        try
+        {
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return NativeMethods.TryGetHardLinkId(handle);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private void RemoveButton_Click(object sender, RoutedEventArgs eventArgs)
+    {
+        if (GetGroupsWithSelection("remove") is not { } groupsWithSelection)
+        {
+            return;
+        }
+
+        var selectedCount = groupsWithSelection.Sum(group => group.Files.Count(file => file.IsSelected));
 
         var deletePermanently = DeletePermanentlyCheckBox.IsChecked == true;
         var selectedFiles = groupsWithSelection.SelectMany(group => group.Files.Where(file => file.IsSelected)).ToList();
@@ -772,7 +947,7 @@ public sealed class DuplicateFile
     public required long Length { get; init; }
     public required DateTime LastWriteTimeUtc { get; init; }
     /// <summary>Identifies the data on disk: hard links to the same file share it.</summary>
-    public required string PhysicalId { get; init; }
+    public required string PhysicalId { get; set; }
     public required string SizeText { get; init; }
     public required string ModifiedText { get; init; }
     public string? ProtectionProvider { get; set; }
