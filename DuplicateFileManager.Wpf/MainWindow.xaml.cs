@@ -13,6 +13,7 @@ using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 
 namespace DuplicateFileManager.Wpf;
@@ -570,12 +571,17 @@ public partial class MainWindow : Window
             return;
         }
 
-        var confirmation = MessageBox.Show(this, $"Permanently delete {selectedCount} selected file{(selectedCount == 1 ? string.Empty : "s")}?", "Remove duplicates", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        var deletePermanently = DeletePermanentlyCheckBox.IsChecked == true;
+        var selectedFiles = groupsWithSelection.SelectMany(group => group.Files.Where(file => file.IsSelected)).ToList();
+        var noRecycleBinCount = deletePermanently ? 0 : selectedFiles.Count(file => !HasRecycleBin(file.FullPath));
+        var confirmation = MessageBox.Show(this, DescribeRemoval(selectedCount, deletePermanently, noRecycleBinCount), "Remove duplicates", MessageBoxButton.YesNo, deletePermanently || noRecycleBinCount > 0 ? MessageBoxImage.Warning : MessageBoxImage.Question);
         if (confirmation != MessageBoxResult.Yes)
         {
             return;
         }
 
+        var owner = new WindowInteropHelper(this).Handle;
+        var recycled = 0;
         var removed = 0;
         var problems = new List<string>();
         foreach (var group in groupsWithSelection)
@@ -601,6 +607,27 @@ public partial class MainWindow : Window
                     continue;
                 }
 
+                if (!deletePermanently && HasRecycleBin(file.FullPath))
+                {
+                    var result = NativeMethods.MoveToRecycleBin(owner, file.FullPath);
+                    if (result.WasDeclined)
+                    {
+                        problems.Add($"{file.FullPath}: can't go to the Recycle Bin and you chose not to delete it permanently, so it was kept.");
+                    }
+                    else if (!result.Succeeded || File.Exists(file.FullPath))
+                    {
+                        problems.Add($"{file.FullPath}: Windows could not move it to the Recycle Bin (error 0x{result.Error:X}).");
+                    }
+                    else
+                    {
+                        file.IsDeleted = true;
+                        recycled++;
+                        removed++;
+                    }
+
+                    continue;
+                }
+
                 try
                 {
                     File.Delete(file.FullPath);
@@ -620,11 +647,60 @@ public partial class MainWindow : Window
             .ToList();
         ShowGroups(remainingGroups);
 
-        StatusText.Text = $"Removed {removed} duplicate file{(removed == 1 ? string.Empty : "s")}."
+        var permanentlyDeleted = removed - recycled;
+        StatusText.Text = $"Removed {removed} duplicate file{(removed == 1 ? string.Empty : "s")}"
+            + (recycled > 0 && permanentlyDeleted > 0 ? $" ({recycled} to the Recycle Bin, {permanentlyDeleted} deleted permanently)."
+                : recycled > 0 ? " to the Recycle Bin."
+                : removed > 0 ? " permanently."
+                : ".")
             + (problems.Count > 0 ? $" {problems.Count} could not be removed." : string.Empty);
         if (problems.Count > 0)
         {
             MessageBox.Show(this, FormatList(problems), "Some files were not removed", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void DeletePermanentlyCheckBox_Changed(object sender, RoutedEventArgs eventArgs)
+    {
+        RemovalModeText.Text = DeletePermanentlyCheckBox.IsChecked == true
+            ? "Files marked for removal are deleted permanently."
+            : "Files marked for removal go to the Recycle Bin.";
+    }
+
+    private static string DescribeRemoval(int count, bool deletePermanently, int noRecycleBinCount)
+    {
+        var files = $"{count} selected file{(count == 1 ? string.Empty : "s")}";
+        if (deletePermanently)
+        {
+            return $"Permanently delete {files}? This can't be undone.";
+        }
+
+        if (noRecycleBinCount == 0)
+        {
+            return $"Move {files} to the Recycle Bin?";
+        }
+
+        var allOfThem = noRecycleBinCount == count;
+        var onDrivesWithout = $"{(allOfThem ? (count == 1 ? "It is" : "They are") : $"{noRecycleBinCount} of them {(noRecycleBinCount == 1 ? "is" : "are")}")} on a network or removable drive, which has no Recycle Bin";
+        return $"Remove {files}?\n\n{onDrivesWithout}, so {(allOfThem ? (count == 1 ? "it" : "they") : (noRecycleBinCount == 1 ? "that one" : "those"))} will be deleted permanently. This can't be undone.";
+    }
+
+    /// <summary>Only local fixed drives have a Recycle Bin; network shares and removable drives delete permanently.</summary>
+    private static bool HasRecycleBin(string fullPath)
+    {
+        var root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            return new DriveInfo(root).DriveType == DriveType.Fixed;
+        }
+        catch (ArgumentException)
+        {
+            return false;
         }
     }
 
