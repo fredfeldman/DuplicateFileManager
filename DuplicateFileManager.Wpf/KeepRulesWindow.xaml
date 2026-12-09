@@ -1,0 +1,35 @@
+<Window x:Class="DuplicateFileManager.Wpf.KeepRulesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Smart review" Width="690" Height="660" MinWidth="620" MinHeight="600"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize" Background="#F7F8F4" FontFamily="Segoe UI">
+    <Window.Resources>
+        <Style TargetType="Button"><Setter Property="Cursor" Value="Hand" /><Setter Property="BorderThickness" Value="0" /></Style>
+        <Style x:Key="SectionLabel" TargetType="TextBlock"><Setter Property="Foreground" Value="#6B786F" /><Setter Property="FontSize" Value="10" /><Setter Property="FontWeight" Value="Bold" /></Style>
+        <Style TargetType="RadioButton"><Setter Property="Foreground" Value="#26322D" /><Setter Property="FontSize" Value="13" /><Setter Property="Margin" Value="0,0,22,0" /></Style>
+        <Style TargetType="ListBox"><Setter Property="Background" Value="White" /><Setter Property="BorderBrush" Value="#D7DFD6" /><Setter Property="FontSize" Value="12" /><Setter Property="Height" Value="78" /></Style>
+    </Window.Resources>
+    <Grid Margin="32"><Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+        <StackPanel><TextBlock Text="Smart review" FontFamily="Georgia" FontSize="29" Foreground="#1E2927" /><TextBlock Text="Choose which copy of each duplicate group to keep. Every other copy is ticked for you to review before anything is removed." Margin="0,7,0,0" Foreground="#647168" FontSize="13" TextWrapping="Wrap" /></StackPanel>
+        <StackPanel Grid.Row="1" Margin="0,24,0,20">
+            <TextBlock Text="KEEP WHICH COPY" Style="{StaticResource SectionLabel}" />
+            <StackPanel Orientation="Horizontal" Margin="0,9,0,0"><RadioButton x:Name="KeepNewestRadio" Content="Newest" GroupName="Keep" /><RadioButton x:Name="KeepOldestRadio" Content="Oldest" GroupName="Keep" /><RadioButton x:Name="KeepShortestPathRadio" Content="Shortest path" GroupName="Keep" /></StackPanel>
+            <CheckBox x:Name="PreferManagedCheckBox" Content="Prefer keeping files the naming provider manages" Foreground="#26322D" FontSize="13" Margin="0,12,0,0" />
+
+            <TextBlock Text="ALWAYS KEEP FILES IN THESE FOLDERS" Style="{StaticResource SectionLabel}" Margin="0,24,0,0" />
+            <TextBlock Text="Files here are kept first and never ticked, for example your Movies library." Foreground="#7A867E" FontSize="12" Margin="0,3,0,7" />
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <ListBox x:Name="KeepFoldersList" />
+                <StackPanel Grid.Column="1" Margin="8,0,0,0"><Button Content="Add folder" Tag="Keep" Click="AddFolderButton_Click" Padding="12,6" Background="#E7EEE2" /><Button Content="Remove" Tag="Keep" Click="RemoveFolderButton_Click" Padding="12,6" Margin="0,6,0,0" Background="Transparent" Foreground="#57685B" /></StackPanel>
+            </Grid>
+
+            <TextBlock Text="PREFER REMOVING COPIES FROM THESE FOLDERS" Style="{StaticResource SectionLabel}" Margin="0,22,0,0" />
+            <TextBlock Text="A copy here is kept only when every copy is in one of these folders, for example Downloads." Foreground="#7A867E" FontSize="12" Margin="0,3,0,7" />
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <ListBox x:Name="RemoveFoldersList" />
+                <StackPanel Grid.Column="1" Margin="8,0,0,0"><Button Content="Add folder" Tag="Remove" Click="AddFolderButton_Click" Padding="12,6" Background="#E7EEE2" /><Button Content="Remove" Tag="Remove" Click="RemoveFolderButton_Click" Padding="12,6" Margin="0,6,0,0" Background="Transparent" Foreground="#57685B" /></StackPanel>
+            </Grid>
+        </StackPanel>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right"><Button Content="Cancel" Click="CancelButton_Click" Padding="18,9" Margin="0,0,9,0" Background="Transparent" Foreground="#54645A" /><Button x:Name="SaveButton" Content="Save and apply" Click="SaveButton_Click" Padding="18,9" Background="#34473D" Foreground="White" /></StackPanel>
+    </Grid>
+</Window>
