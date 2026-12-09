@@ -31,6 +31,8 @@ public partial class MainWindow : Window
     private string? savedRootFolder;
     private AppConfigLocations configLocations = AppConfigLocations.Default;
     private CancellationTokenSource? scanCancellation;
+    private KeepRules keepRules = KeepRules.Default;
+    private NamingRules lastNamingRules = NamingRules.Off;
     public ObservableCollection<DuplicateGroup> DuplicateGroups { get; } = [];
 
     public MainWindow()
@@ -43,6 +45,7 @@ public partial class MainWindow : Window
             string.IsNullOrWhiteSpace(settings.WhisparrConfigPath) ? AppConfigLocations.Default.WhisparrConfigPath : settings.WhisparrConfigPath,
             string.IsNullOrWhiteSpace(settings.RadarrConfigPath) ? AppConfigLocations.Default.RadarrConfigPath : settings.RadarrConfigPath,
             string.IsNullOrWhiteSpace(settings.SonarrConfigPath) ? AppConfigLocations.Default.SonarrConfigPath : settings.SonarrConfigPath);
+        keepRules = settings.KeepRules?.Normalize() ?? KeepRules.Default;
         NamingProviderSelector.SelectedValue = settings.NamingProvider ?? DetectInstalledProvider(configLocations).ToString();
         if (savedRootFolder is not null)
         {
@@ -111,9 +114,10 @@ public partial class MainWindow : Window
             var namingRules = await LoadNamingRulesAsync(SelectedNamingProvider, cancellationToken);
             var groups = DuplicateGroups.Select(group =>
             {
-                ApplyProtection(group.Files, namingRules);
+                ApplyProtection(group.Files, namingRules, keepRules);
                 return DuplicateGroup.Create(group.Files);
             }).OfType<DuplicateGroup>().ToList();
+            lastNamingRules = namingRules;
             ShowGroups(groups);
             StatusText.Text = $"Protection updated and suggested selections reset. {DescribeProtection(namingRules)}";
         }
@@ -127,6 +131,37 @@ public partial class MainWindow : Window
             scanCancellation.Dispose();
             scanCancellation = null;
         }
+    }
+
+    private void SmartReviewButton_Click(object sender, RoutedEventArgs eventArgs)
+    {
+        var window = new KeepRulesWindow(keepRules, savedRootFolder) { Owner = this };
+        if (window.ShowDialog() != true)
+        {
+            return;
+        }
+
+        keepRules = window.Rules;
+        TrySaveSettings();
+        if (DuplicateGroups.Count == 0)
+        {
+            StatusText.Text = $"Keep rules saved. The next scan keeps {keepRules.Describe()} in each group.";
+            return;
+        }
+
+        // The naming rules from the last scan still apply, so there is no need to ask the provider again.
+        var groups = DuplicateGroups.Select(group =>
+        {
+            ApplyProtection(group.Files, lastNamingRules, keepRules);
+            return DuplicateGroup.Create(group.Files);
+        }).OfType<DuplicateGroup>().ToList();
+        ShowGroups(groups);
+        var preferences = new List<string>();
+        if (keepRules.AlwaysKeepFolders.Count > 0 || keepRules.PreferRemoveFolders.Count > 0) preferences.Add("your folder choices");
+        if (keepRules.PreferManaged && lastNamingRules.Enabled) preferences.Add($"{lastNamingRules.ProviderName}-managed files");
+        StatusText.Text = $"Keep rules applied: each group keeps {keepRules.Describe()}"
+            + (preferences.Count > 0 ? $", after {string.Join(" and ", preferences)}" : string.Empty)
+            + ". Suggested selections were reset.";
     }
 
     private void SettingsButton_Click(object sender, RoutedEventArgs eventArgs)
@@ -153,11 +188,13 @@ public partial class MainWindow : Window
         {
             StatusText.Text = "Loading naming rules...";
             var namingRules = await LoadNamingRulesAsync(SelectedNamingProvider, cancellationToken);
+            var rules = keepRules;
             StatusText.Text = "Finding files...";
             var files = await Task.Run(() => EnumerateFiles(rootFolder, cancellationToken), cancellationToken);
             StatusText.Text = $"Hashing {files.Count:N0} files locally...";
-            var result = await Task.Run(() => FindDuplicateGroups(files, rootFolder, namingRules, cancellationToken), cancellationToken);
+            var result = await Task.Run(() => FindDuplicateGroups(files, rootFolder, namingRules, rules, cancellationToken), cancellationToken);
 
+            lastNamingRules = namingRules;
             ShowGroups(result.Groups);
             var status = result.Groups.Count == 0
                 ? $"No exact duplicates found in {rootFolder}."
@@ -193,6 +230,7 @@ public partial class MainWindow : Window
         RemoveButton.IsEnabled = !isScanning;
         HardLinkButton.IsEnabled = !isScanning;
         SettingsButton.IsEnabled = !isScanning;
+        SmartReviewButton.IsEnabled = !isScanning;
         NamingProviderSelector.IsEnabled = !isScanning;
         ScanProgress.Visibility = isScanning ? Visibility.Visible : Visibility.Collapsed;
         StopScanButton.Visibility = isScanning ? Visibility.Visible : Visibility.Collapsed;
@@ -285,7 +323,7 @@ public partial class MainWindow : Window
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new ScanSettings(savedRootFolder ?? string.Empty, SelectedNamingProvider.ToString(), configLocations.WhisparrConfigPath, configLocations.RadarrConfigPath, configLocations.SonarrConfigPath)));
+            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new ScanSettings(savedRootFolder ?? string.Empty, SelectedNamingProvider.ToString(), configLocations.WhisparrConfigPath, configLocations.RadarrConfigPath, configLocations.SonarrConfigPath, keepRules)));
             return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -295,7 +333,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private static ScanResult FindDuplicateGroups(List<FileInfo> files, string rootFolder, NamingRules namingRules, CancellationToken cancellationToken)
+    private static ScanResult FindDuplicateGroups(List<FileInfo> files, string rootFolder, NamingRules namingRules, KeepRules keepRules, CancellationToken cancellationToken)
     {
         var skipped = 0;
         var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 4), CancellationToken = cancellationToken };
@@ -334,7 +372,7 @@ public partial class MainWindow : Window
             // Every file in a size group has the same length, so each hash bucket here is already complete.
             foreach (var hashedFiles in confirmedHashes.Values.Where(bag => bag.Count > 1))
             {
-                if (CreateGroup(hashedFiles.ToList(), rootFolder, namingRules) is { } group)
+                if (CreateGroup(hashedFiles.ToList(), rootFolder, namingRules, keepRules) is { } group)
                 {
                     groups.Add(group);
                 }
@@ -344,7 +382,7 @@ public partial class MainWindow : Window
         return new ScanResult(groups, skipped);
     }
 
-    private static DuplicateGroup? CreateGroup(List<HashedFile> hashedFiles, string rootFolder, NamingRules namingRules)
+    private static DuplicateGroup? CreateGroup(List<HashedFile> hashedFiles, string rootFolder, NamingRules namingRules, KeepRules keepRules)
     {
         var fileItems = hashedFiles.OrderByDescending(entry => entry.File.LastWriteTimeUtc).Select(entry =>
         {
@@ -362,21 +400,48 @@ public partial class MainWindow : Window
                 ModifiedText = file.LastWriteTime.ToString("d"),
             };
         }).ToList();
-        ApplyProtection(fileItems, namingRules);
+        ApplyProtection(fileItems, namingRules, keepRules);
         return DuplicateGroup.Create(fileItems);
     }
 
-    /// <summary>Marks managed files and pre-selects every other copy except the first (newest) one.</summary>
-    private static void ApplyProtection(List<DuplicateFile> files, NamingRules namingRules)
+    /// <summary>
+    /// Marks managed files, puts the copy the keep rules choose first, and ticks every other copy except managed
+    /// files, files in always-keep folders and hard links to the kept copy.
+    /// </summary>
+    private static void ApplyProtection(List<DuplicateFile> files, NamingRules namingRules, KeepRules keepRules)
     {
-        var keptPhysicalId = files[0].PhysicalId;
-        for (var index = 0; index < files.Count; index++)
+        foreach (var file in files)
         {
-            var file = files[index];
-            var isManaged = IsManagedFile(file.FullPath, namingRules);
-            file.ProtectionProvider = isManaged ? namingRules.ProviderName : null;
+            file.ProtectionProvider = IsManagedFile(file.FullPath, namingRules) ? namingRules.ProviderName : null;
+            file.InKeepFolder = keepRules.IsInKeepFolder(file.FullPath);
+        }
+
+        // Sorting is stable and ends on the full path, so the same files always give the same kept copy.
+        var ranked = files
+            .OrderByDescending(file => file.InKeepFolder)
+            .ThenByDescending(file => keepRules.PreferManaged && file.ProtectionProvider is not null)
+            .ThenBy(file => keepRules.IsInRemoveFolder(file.FullPath))
+            .ThenBy(file => keepRules.Keep switch
+            {
+                KeepPreference.Oldest => file.LastWriteTimeUtc.Ticks,
+                KeepPreference.ShortestPath => file.FullPath.Length,
+                _ => -file.LastWriteTimeUtc.Ticks,
+            })
+            .ThenByDescending(file => file.LastWriteTimeUtc)
+            .ThenBy(file => file.FullPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        files.Clear();
+        files.AddRange(ranked);
+
+        var kept = files[0];
+        foreach (var file in files)
+        {
+            file.IsKept = ReferenceEquals(file, kept);
             // A hard link to the copy being kept shares its data, so deleting it frees nothing.
-            file.IsSelected = index > 0 && !isManaged && !string.Equals(file.PhysicalId, keptPhysicalId, StringComparison.OrdinalIgnoreCase);
+            file.IsSelected = !file.IsKept
+                && file.ProtectionProvider is null
+                && !file.InKeepFolder
+                && !string.Equals(file.PhysicalId, kept.PhysicalId, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -686,6 +751,7 @@ public partial class MainWindow : Window
                 SizeText = target.SizeText,
                 ModifiedText = target.ModifiedText,
                 ProtectionProvider = file.ProtectionProvider,
+                InKeepFolder = file.InKeepFolder,
             };
             linked++;
         }
@@ -952,7 +1018,16 @@ public sealed class DuplicateFile
     public required string ModifiedText { get; init; }
     public string? ProtectionProvider { get; set; }
     public bool IsHardLink { get; set; }
-    public string ProtectionStatus => ProtectionProvider is not null ? $"{ProtectionProvider} managed" : IsHardLink ? "Hard link" : "Review copy";
+    /// <summary>True for the copy the keep rules chose to keep.</summary>
+    public bool IsKept { get; set; }
+    /// <summary>True when the file is in one of the keep rules' always-keep folders.</summary>
+    public bool InKeepFolder { get; set; }
+    public string ProtectionStatus =>
+        ProtectionProvider is not null ? $"{ProtectionProvider} managed"
+        : InKeepFolder ? "Keep folder"
+        : IsKept ? "Kept copy"
+        : IsHardLink ? "Hard link"
+        : "Review copy";
     public bool IsSelected { get; set; }
     public bool IsDeleted { get; set; }
 }
@@ -977,7 +1052,7 @@ public sealed record NamingRules(NamingProvider Provider, bool Enabled, string? 
     public string ProviderName => Provider.ToString();
 }
 
-public sealed record ScanSettings(string RootFolder, string? NamingProvider, string? WhisparrConfigPath, string? RadarrConfigPath, string? SonarrConfigPath)
+public sealed record ScanSettings(string RootFolder, string? NamingProvider, string? WhisparrConfigPath, string? RadarrConfigPath, string? SonarrConfigPath, KeepRules? KeepRules = null)
 {
     public static ScanSettings Default { get; } = new(string.Empty, null, null, null, null);
 }
