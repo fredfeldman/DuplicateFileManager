@@ -3,12 +3,8 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
-using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Xml;
-using System.Xml.Linq;
 using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,18 +17,12 @@ namespace DuplicateFileManager.Wpf;
 public partial class MainWindow : Window
 {
     private const int ChunkSize = 65536;
-    private const string MoviePattern = @"^.+ \(\d{4}\)(?:[\s\-_.\[].*)?$";
-    private const string EpisodePattern = @"^.+ - S\d{1,3}E\d{1,3}.*";
-    private const string DailyEpisodePattern = @"^.+ - \d{4}[ ._-]\d{2}[ ._-]\d{2}.*";
-    private const string ScenePattern = @"^.+ on \d{4}-\d{2}-\d{2} @ .+ - .+";
-    private static readonly TimeSpan NamingRulesTimeout = TimeSpan.FromSeconds(10);
     private static readonly string SettingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DuplicateFileManager", "settings.json");
-    private static readonly HttpClient HttpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
     private string? savedRootFolder;
     private AppConfigLocations configLocations = AppConfigLocations.Default;
     private CancellationTokenSource? scanCancellation;
     private KeepRules keepRules = KeepRules.Default;
-    private NamingRules lastNamingRules = NamingRules.Off;
+    private Protection lastProtection = Protection.Off;
     public ObservableCollection<DuplicateGroup> DuplicateGroups { get; } = [];
 
     public MainWindow()
@@ -46,7 +36,11 @@ public partial class MainWindow : Window
             string.IsNullOrWhiteSpace(settings.RadarrConfigPath) ? AppConfigLocations.Default.RadarrConfigPath : settings.RadarrConfigPath,
             string.IsNullOrWhiteSpace(settings.SonarrConfigPath) ? AppConfigLocations.Default.SonarrConfigPath : settings.SonarrConfigPath);
         keepRules = settings.KeepRules?.Normalize() ?? KeepRules.Default;
-        NamingProviderSelector.SelectedValue = settings.NamingProvider ?? DetectInstalledProvider(configLocations).ToString();
+        SetSelectedProviders(settings.NamingProviders is { } saved
+            ? saved.Select(name => Enum.TryParse<NamingProvider>(name, out var provider) ? provider : NamingProvider.None)
+            : Enum.TryParse<NamingProvider>(settings.NamingProvider, out var single)
+                ? [single]
+                : DetectInstalledProviders(configLocations));
         if (savedRootFolder is not null)
         {
             SidebarRootText.Text = savedRootFolder;
@@ -55,8 +49,25 @@ public partial class MainWindow : Window
         RescanButton.IsEnabled = savedRootFolder is not null;
     }
 
-    private static NamingProvider DetectInstalledProvider(AppConfigLocations locations) =>
-        new[] { NamingProvider.Radarr, NamingProvider.Sonarr, NamingProvider.Whisparr }.FirstOrDefault(provider => File.Exists(locations.GetPath(provider)), NamingProvider.None);
+    /// <summary>On first run, turn on every provider whose config.xml is where it is usually installed.</summary>
+    private static IEnumerable<NamingProvider> DetectInstalledProviders(AppConfigLocations locations) =>
+        new[] { NamingProvider.Radarr, NamingProvider.Sonarr, NamingProvider.Whisparr }.Where(provider => File.Exists(locations.GetPath(provider)));
+
+    private IEnumerable<CheckBox> ProviderCheckBoxes => [WhisparrCheckBox, RadarrCheckBox, SonarrCheckBox];
+
+    private IReadOnlyList<NamingProvider> SelectedProviders => ProviderCheckBoxes
+        .Where(checkBox => checkBox.IsChecked == true)
+        .Select(checkBox => Enum.Parse<NamingProvider>((string)checkBox.Tag))
+        .ToList();
+
+    private void SetSelectedProviders(IEnumerable<NamingProvider> providers)
+    {
+        var selected = providers.ToHashSet();
+        foreach (var checkBox in ProviderCheckBoxes)
+        {
+            checkBox.IsChecked = selected.Contains(Enum.Parse<NamingProvider>((string)checkBox.Tag));
+        }
+    }
 
     protected override void OnClosing(CancelEventArgs eventArgs)
     {
@@ -89,13 +100,8 @@ public partial class MainWindow : Window
         await ScanFolderAsync(savedRootFolder);
     }
 
-    private async void NamingProviderSelector_SelectionChanged(object sender, SelectionChangedEventArgs eventArgs)
+    private async void ProviderCheckBox_Click(object sender, RoutedEventArgs eventArgs)
     {
-        if (!IsLoaded)
-        {
-            return;
-        }
-
         TrySaveSettings();
         if (DuplicateGroups.Count > 0)
         {
@@ -110,20 +116,20 @@ public partial class MainWindow : Window
         SetScanning(true);
         try
         {
-            StatusText.Text = "Loading naming rules...";
-            var namingRules = await LoadNamingRulesAsync(SelectedNamingProvider, cancellationToken);
+            StatusText.Text = "Asking naming providers what they manage...";
+            var protection = await ProviderClient.LoadAsync(SelectedProviders, configLocations, cancellationToken);
             var groups = DuplicateGroups.Select(group =>
             {
-                ApplyProtection(group.Files, namingRules, keepRules);
+                ApplyProtection(group.Files, protection, keepRules);
                 return DuplicateGroup.Create(group.Files);
             }).OfType<DuplicateGroup>().ToList();
-            lastNamingRules = namingRules;
+            lastProtection = protection;
             ShowGroups(groups);
-            StatusText.Text = $"Protection updated and suggested selections reset. {DescribeProtection(namingRules)}";
+            StatusText.Text = $"Protection updated and suggested selections reset. {protection.Describe()}";
         }
         catch (OperationCanceledException)
         {
-            StatusText.Text = "Stopped. Protection still reflects the previous provider.";
+            StatusText.Text = "Stopped. Protection still reflects the previous providers.";
         }
         finally
         {
@@ -152,13 +158,13 @@ public partial class MainWindow : Window
         // The naming rules from the last scan still apply, so there is no need to ask the provider again.
         var groups = DuplicateGroups.Select(group =>
         {
-            ApplyProtection(group.Files, lastNamingRules, keepRules);
+            ApplyProtection(group.Files, lastProtection, keepRules);
             return DuplicateGroup.Create(group.Files);
         }).OfType<DuplicateGroup>().ToList();
         ShowGroups(groups);
         var preferences = new List<string>();
         if (keepRules.AlwaysKeepFolders.Count > 0 || keepRules.PreferRemoveFolders.Count > 0) preferences.Add("your folder choices");
-        if (keepRules.PreferManaged && lastNamingRules.Enabled) preferences.Add($"{lastNamingRules.ProviderName}-managed files");
+        if (keepRules.PreferManaged && lastProtection.AnyEnabled) preferences.Add($"files {lastProtection.EnabledNames} {(lastProtection.Providers.Count(rules => rules.Enabled) == 1 ? "manages" : "manage")}");
         StatusText.Text = $"Keep rules applied: each group keeps {keepRules.Describe()}"
             + (preferences.Count > 0 ? $", after {string.Join(" and ", preferences)}" : string.Empty)
             + ". Suggested selections were reset.";
@@ -186,19 +192,19 @@ public partial class MainWindow : Window
 
         try
         {
-            StatusText.Text = "Loading naming rules...";
-            var namingRules = await LoadNamingRulesAsync(SelectedNamingProvider, cancellationToken);
+            StatusText.Text = "Asking naming providers what they manage...";
+            var protection = await ProviderClient.LoadAsync(SelectedProviders, configLocations, cancellationToken);
             var rules = keepRules;
             StatusText.Text = "Finding files...";
             var files = await Task.Run(() => EnumerateFiles(rootFolder, cancellationToken), cancellationToken);
             StatusText.Text = $"Hashing {files.Count:N0} files locally...";
-            var result = await Task.Run(() => FindDuplicateGroups(files, rootFolder, namingRules, rules, cancellationToken), cancellationToken);
+            var result = await Task.Run(() => FindDuplicateGroups(files, rootFolder, protection, rules, cancellationToken), cancellationToken);
 
-            lastNamingRules = namingRules;
+            lastProtection = protection;
             ShowGroups(result.Groups);
             var status = result.Groups.Count == 0
                 ? $"No exact duplicates found in {rootFolder}."
-                : $"Scan complete for {rootFolder}. {DescribeProtection(namingRules)}";
+                : $"Scan complete for {rootFolder}. {protection.Describe()}";
             if (result.SkippedFiles > 0)
             {
                 status += $" {result.SkippedFiles:N0} file{(result.SkippedFiles == 1 ? " was" : "s were")} in use or unreadable and skipped.";
@@ -231,7 +237,7 @@ public partial class MainWindow : Window
         HardLinkButton.IsEnabled = !isScanning;
         SettingsButton.IsEnabled = !isScanning;
         SmartReviewButton.IsEnabled = !isScanning;
-        NamingProviderSelector.IsEnabled = !isScanning;
+        ProviderPanel.IsEnabled = !isScanning;
         ScanProgress.Visibility = isScanning ? Visibility.Visible : Visibility.Collapsed;
         StopScanButton.Visibility = isScanning ? Visibility.Visible : Visibility.Collapsed;
         StopScanButton.IsEnabled = isScanning;
@@ -269,12 +275,6 @@ public partial class MainWindow : Window
 
         return volume;
     }
-
-    private static string DescribeProtection(NamingRules rules) => rules.Provider == NamingProvider.None
-        ? "Naming protection is off."
-        : rules.Enabled
-            ? $"{rules.ProviderName} naming rules protect managed files from removal."
-            : $"{rules.ProviderName} naming rules were unavailable ({rules.DisabledReason}), so no files were protected.";
 
     private void StopScanButton_Click(object sender, RoutedEventArgs eventArgs)
     {
@@ -316,14 +316,12 @@ public partial class MainWindow : Window
         }
     }
 
-    private NamingProvider SelectedNamingProvider => Enum.TryParse<NamingProvider>(NamingProviderSelector.SelectedValue?.ToString(), out var provider) ? provider : NamingProvider.None;
-
     private bool TrySaveSettings()
     {
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new ScanSettings(savedRootFolder ?? string.Empty, SelectedNamingProvider.ToString(), configLocations.WhisparrConfigPath, configLocations.RadarrConfigPath, configLocations.SonarrConfigPath, keepRules)));
+            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new ScanSettings(savedRootFolder ?? string.Empty, null, configLocations.WhisparrConfigPath, configLocations.RadarrConfigPath, configLocations.SonarrConfigPath, keepRules, SelectedProviders.Select(provider => provider.ToString()).ToList())));
             return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -333,7 +331,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private static ScanResult FindDuplicateGroups(List<FileInfo> files, string rootFolder, NamingRules namingRules, KeepRules keepRules, CancellationToken cancellationToken)
+    private static ScanResult FindDuplicateGroups(List<FileInfo> files, string rootFolder, Protection protection, KeepRules keepRules, CancellationToken cancellationToken)
     {
         var skipped = 0;
         var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 4), CancellationToken = cancellationToken };
@@ -372,7 +370,7 @@ public partial class MainWindow : Window
             // Every file in a size group has the same length, so each hash bucket here is already complete.
             foreach (var hashedFiles in confirmedHashes.Values.Where(bag => bag.Count > 1))
             {
-                if (CreateGroup(hashedFiles.ToList(), rootFolder, namingRules, keepRules) is { } group)
+                if (CreateGroup(hashedFiles.ToList(), rootFolder, protection, keepRules) is { } group)
                 {
                     groups.Add(group);
                 }
@@ -382,7 +380,7 @@ public partial class MainWindow : Window
         return new ScanResult(groups, skipped);
     }
 
-    private static DuplicateGroup? CreateGroup(List<HashedFile> hashedFiles, string rootFolder, NamingRules namingRules, KeepRules keepRules)
+    private static DuplicateGroup? CreateGroup(List<HashedFile> hashedFiles, string rootFolder, Protection protection, KeepRules keepRules)
     {
         var fileItems = hashedFiles.OrderByDescending(entry => entry.File.LastWriteTimeUtc).Select(entry =>
         {
@@ -400,7 +398,7 @@ public partial class MainWindow : Window
                 ModifiedText = file.LastWriteTime.ToString("d"),
             };
         }).ToList();
-        ApplyProtection(fileItems, namingRules, keepRules);
+        ApplyProtection(fileItems, protection, keepRules);
         return DuplicateGroup.Create(fileItems);
     }
 
@@ -408,11 +406,11 @@ public partial class MainWindow : Window
     /// Marks managed files, puts the copy the keep rules choose first, and ticks every other copy except managed
     /// files, files in always-keep folders and hard links to the kept copy.
     /// </summary>
-    private static void ApplyProtection(List<DuplicateFile> files, NamingRules namingRules, KeepRules keepRules)
+    private static void ApplyProtection(List<DuplicateFile> files, Protection protection, KeepRules keepRules)
     {
         foreach (var file in files)
         {
-            file.ProtectionProvider = IsManagedFile(file.FullPath, namingRules) ? namingRules.ProviderName : null;
+            file.ProtectionProvider = protection.ManagedBy(file.FullPath);
             file.InKeepFolder = keepRules.IsInKeepFolder(file.FullPath);
         }
 
@@ -486,148 +484,6 @@ public partial class MainWindow : Window
 
         return Convert.ToHexString(hash.GetHashAndReset());
     }
-
-    private async Task<NamingRules> LoadNamingRulesAsync(NamingProvider provider, CancellationToken cancellationToken)
-    {
-        if (provider == NamingProvider.None)
-        {
-            return NamingRules.Off;
-        }
-
-        var configPath = configLocations.GetPath(provider);
-        if (!File.Exists(configPath))
-        {
-            return NamingRules.Disabled(provider, $"no config.xml at {configPath}");
-        }
-
-        try
-        {
-            var config = XDocument.Load(configPath).Root;
-            var port = config?.Element("Port")?.Value.Trim();
-            var apiKey = config?.Element("ApiKey")?.Value.Trim();
-            if (string.IsNullOrWhiteSpace(port) || string.IsNullOrWhiteSpace(apiKey))
-            {
-                return NamingRules.Disabled(provider, "config.xml has no port or API key");
-            }
-
-            var baseUrl = BuildBaseUrl(config?.Element("BindAddress")?.Value, port, config?.Element("UrlBase")?.Value);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(NamingRulesTimeout);
-
-            using var naming = await GetJsonAsync($"{baseUrl}api/v3/config/naming", apiKey, timeout.Token);
-            if (naming is null)
-            {
-                return NamingRules.Disabled(provider, $"{provider} refused the naming request");
-            }
-
-            var rules = naming.RootElement;
-            if (!GetBoolean(rules, "renameMovies") && !GetBoolean(rules, "renameEpisodes") && !GetBoolean(rules, "renameScenes"))
-            {
-                return NamingRules.Disabled(provider, $"renaming is turned off in {provider}");
-            }
-
-            return new NamingRules(provider, true, null)
-            {
-                StandardMovieFormat = GetString(rules, "standardMovieFormat"),
-                StandardEpisodeFormat = GetString(rules, "standardEpisodeFormat"),
-                DailyEpisodeFormat = GetString(rules, "dailyEpisodeFormat"),
-                StandardSceneFormat = GetString(rules, "standardSceneFormat"),
-                RootFolders = await LoadRootFoldersAsync(baseUrl, apiKey, timeout.Token),
-            };
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return NamingRules.Disabled(provider, $"{provider} did not respond within {NamingRulesTimeout.TotalSeconds:0} seconds");
-        }
-        catch (HttpRequestException)
-        {
-            return NamingRules.Disabled(provider, $"{provider} is not running or could not be reached");
-        }
-        catch (Exception exception) when (exception is XmlException or IOException or UnauthorizedAccessException or JsonException or UriFormatException or InvalidOperationException)
-        {
-            return NamingRules.Disabled(provider, $"config.xml or the {provider} response could not be read");
-        }
-    }
-
-    private static string BuildBaseUrl(string? bindAddress, string port, string? urlBase)
-    {
-        var host = bindAddress?.Trim() is { Length: > 0 } address and not ("*" or "0.0.0.0" or "::" or "[::]") ? address : "localhost";
-        if (host.Contains(':') && !host.StartsWith('['))
-        {
-            host = $"[{host}]";
-        }
-
-        var basePath = urlBase?.Trim().Trim('/') is { Length: > 0 } path ? $"{path}/" : string.Empty;
-        return $"http://{host}:{port}/{basePath}";
-    }
-
-    private static async Task<IReadOnlyList<string>> LoadRootFoldersAsync(string baseUrl, string apiKey, CancellationToken cancellationToken)
-    {
-        using var document = await GetJsonAsync($"{baseUrl}api/v3/rootfolder", apiKey, cancellationToken);
-        if (document is null || document.RootElement.ValueKind != JsonValueKind.Array)
-        {
-            return [];
-        }
-
-        // Only folders this PC can see are usable; a service in Docker reports paths like /movies that don't exist here.
-        return document.RootElement.EnumerateArray()
-            .Select(folder => GetString(folder, "path"))
-            .Where(path => path.Length > 0 && Path.IsPathFullyQualified(path) && Directory.Exists(path))
-            .Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)))
-            .ToList();
-    }
-
-    private static async Task<JsonDocument?> GetJsonAsync(string url, string apiKey, CancellationToken cancellationToken)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.Add("X-Api-Key", apiKey);
-        using var response = await HttpClient.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            return null;
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        return await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
-    }
-
-    private static bool IsManagedFile(string fullPath, NamingRules rules)
-    {
-        if (!rules.Enabled)
-        {
-            return false;
-        }
-
-        // When the service reports library folders this PC can see, only files inside them count as managed.
-        // Otherwise fall back to the file name alone, which protects more files rather than fewer.
-        if (rules.RootFolders.Count > 0 && !rules.RootFolders.Any(root => fullPath.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
-        {
-            return false;
-        }
-
-        var name = Path.GetFileNameWithoutExtension(fullPath);
-        return rules.Provider switch
-        {
-            NamingProvider.Radarr => MatchesConfiguredName(name, rules.StandardMovieFormat, MoviePattern),
-            NamingProvider.Whisparr => MatchesConfiguredName(name, rules.StandardMovieFormat, MoviePattern) || MatchesConfiguredName(name, rules.StandardSceneFormat, ScenePattern),
-            NamingProvider.Sonarr => MatchesConfiguredName(name, rules.StandardEpisodeFormat, EpisodePattern) || MatchesConfiguredName(name, rules.DailyEpisodeFormat, DailyEpisodePattern),
-            _ => false,
-        };
-    }
-
-    private static bool MatchesConfiguredName(string fileName, string format, string defaultPattern)
-    {
-        if (string.IsNullOrWhiteSpace(format)) return false;
-        var pattern = format.Contains("{Release Year}", StringComparison.OrdinalIgnoreCase) ? MoviePattern
-            : format.Contains("{season", StringComparison.OrdinalIgnoreCase) ? EpisodePattern
-            : format.Contains("{Air-Date}", StringComparison.OrdinalIgnoreCase) ? DailyEpisodePattern
-            : format.Contains("{Scene CleanTitle}", StringComparison.OrdinalIgnoreCase) ? ScenePattern
-            : defaultPattern;
-        return Regex.IsMatch(fileName, pattern);
-    }
-
-    private static bool GetBoolean(JsonElement rules, string propertyName) => rules.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.True;
-    private static string GetString(JsonElement rules, string propertyName) => rules.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : string.Empty;
 
     private void FileGrid_PreviewMouseWheel(object sender, MouseWheelEventArgs eventArgs)
     {
@@ -1032,27 +888,9 @@ public sealed class DuplicateFile
     public bool IsDeleted { get; set; }
 }
 
-public enum NamingProvider
-{
-    None,
-    Whisparr,
-    Radarr,
-    Sonarr,
-}
-
-public sealed record NamingRules(NamingProvider Provider, bool Enabled, string? DisabledReason)
-{
-    public string StandardMovieFormat { get; init; } = string.Empty;
-    public string StandardEpisodeFormat { get; init; } = string.Empty;
-    public string DailyEpisodeFormat { get; init; } = string.Empty;
-    public string StandardSceneFormat { get; init; } = string.Empty;
-    public IReadOnlyList<string> RootFolders { get; init; } = [];
-    public static NamingRules Off { get; } = new(NamingProvider.None, false, null);
-    public static NamingRules Disabled(NamingProvider provider, string reason) => new(provider, false, reason);
-    public string ProviderName => Provider.ToString();
-}
-
-public sealed record ScanSettings(string RootFolder, string? NamingProvider, string? WhisparrConfigPath, string? RadarrConfigPath, string? SonarrConfigPath, KeepRules? KeepRules = null)
+/// <param name="NamingProvider">The single provider older versions saved; read only to carry it over.</param>
+/// <param name="NamingProviders">Every naming provider that is turned on.</param>
+public sealed record ScanSettings(string RootFolder, string? NamingProvider, string? WhisparrConfigPath, string? RadarrConfigPath, string? SonarrConfigPath, KeepRules? KeepRules = null, IReadOnlyList<string>? NamingProviders = null)
 {
     public static ScanSettings Default { get; } = new(string.Empty, null, null, null, null);
 }
