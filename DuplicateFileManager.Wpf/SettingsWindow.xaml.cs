@@ -1,6 +1,7 @@
 using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 
 namespace DuplicateFileManager.Wpf;
 
@@ -46,6 +47,35 @@ public partial class SettingsWindow : Window
         ShowConfigLocations();
     }
 
+    /// <summary>Tries the config.xml currently shown, so a new path can be checked before saving it.</summary>
+    private async void TestButton_Click(object sender, RoutedEventArgs eventArgs)
+    {
+        if (sender is not Button { Tag: string name } button || !Enum.TryParse<NamingProvider>(name, out var provider))
+        {
+            return;
+        }
+
+        var result = provider switch
+        {
+            NamingProvider.Radarr => RadarrTestText,
+            NamingProvider.Sonarr => SonarrTestText,
+            _ => WhisparrTestText,
+        };
+        button.IsEnabled = false;
+        result.Foreground = (Brush)new BrushConverter().ConvertFrom("#647168")!;
+        result.Text = "Testing...";
+        try
+        {
+            var rules = await ProviderClient.LoadAsync(provider, ConfigLocations.GetPath(provider), CancellationToken.None);
+            result.Foreground = (Brush)new BrushConverter().ConvertFrom(!rules.Enabled ? "#9A3E34" : rules.LibraryFiles is not null ? "#4E7A2E" : "#8A6A1E")!;
+            result.Text = rules.DescribeTest();
+        }
+        finally
+        {
+            button.IsEnabled = true;
+        }
+    }
+
     private void SaveButton_Click(object sender, RoutedEventArgs eventArgs)
     {
         DialogResult = true;
@@ -61,6 +91,9 @@ public partial class SettingsWindow : Window
         WhisparrPathTextBox.Text = ConfigLocations.WhisparrConfigPath;
         RadarrPathTextBox.Text = ConfigLocations.RadarrConfigPath;
         SonarrPathTextBox.Text = ConfigLocations.SonarrConfigPath;
+
+        // A result describes the path that was tested, so clear it once a path changes.
+        WhisparrTestText.Text = RadarrTestText.Text = SonarrTestText.Text = string.Empty;
     }
 }
 
