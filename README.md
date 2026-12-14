@@ -16,6 +16,7 @@ Duplicate File Manager is a Windows WPF application for finding exact duplicate 
 - **Replace with hard links**: turn ticked copies into hard links to a kept copy on the same drive, so every path keeps working (useful when Radarr or Sonarr still seeds the download copy) while the space is freed. Shown only when a group has copies on one drive that supports hard links, such as NTFS.
 - **Smart review** keep rules: keep the newest, oldest or shortest-path copy, always keep chosen folders, prefer removing from chosen folders, and prefer provider-managed files. Changing them re-ticks the results without rescanning.
 - Safe removal: at least one copy of each group must be kept, files that changed since the scan are left alone, failures are reported, and the list updates afterwards.
+- Windows 11 look, using WPF's built-in Fluent theme (light variant) with the app's own colours.
 
 ## Requirements
 

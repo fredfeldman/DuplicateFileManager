@@ -4,10 +4,10 @@
         Title="Smart review" Width="690" Height="660" MinWidth="620" MinHeight="600"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResize" Background="#F7F8F4" FontFamily="Segoe UI">
     <Window.Resources>
-        <Style TargetType="Button"><Setter Property="Cursor" Value="Hand" /><Setter Property="BorderThickness" Value="0" /></Style>
+        <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Cursor" Value="Hand" /><Setter Property="BorderThickness" Value="0" /></Style>
         <Style x:Key="SectionLabel" TargetType="TextBlock"><Setter Property="Foreground" Value="#6B786F" /><Setter Property="FontSize" Value="10" /><Setter Property="FontWeight" Value="Bold" /></Style>
-        <Style TargetType="RadioButton"><Setter Property="Foreground" Value="#26322D" /><Setter Property="FontSize" Value="13" /><Setter Property="Margin" Value="0,0,22,0" /></Style>
-        <Style TargetType="ListBox"><Setter Property="Background" Value="White" /><Setter Property="BorderBrush" Value="#D7DFD6" /><Setter Property="FontSize" Value="12" /><Setter Property="Height" Value="78" /></Style>
+        <Style TargetType="RadioButton" BasedOn="{StaticResource {x:Type RadioButton}}"><Setter Property="Foreground" Value="#26322D" /><Setter Property="FontSize" Value="13" /><Setter Property="Margin" Value="0,0,22,0" /></Style>
+        <Style TargetType="ListBox" BasedOn="{StaticResource {x:Type ListBox}}"><Setter Property="Background" Value="White" /><Setter Property="BorderBrush" Value="#D7DFD6" /><Setter Property="FontSize" Value="12" /><Setter Property="Height" Value="78" /></Style>
     </Window.Resources>
     <Grid Margin="32"><Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
         <StackPanel><TextBlock Text="Smart review" FontFamily="Georgia" FontSize="29" Foreground="#1E2927" /><TextBlock Text="Choose which copy of each duplicate group to keep. Every other copy is ticked for you to review before anything is removed." Margin="0,7,0,0" Foreground="#647168" FontSize="13" TextWrapping="Wrap" /></StackPanel>
