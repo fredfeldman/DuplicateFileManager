@@ -87,6 +87,50 @@ internal static class NativeMethods
         return error == 0 ? RecycleResult.Recycled : RecycleResult.Failed(error);
     }
 
+    private const uint FileSupportsHardLinks = 0x00400000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "GetVolumePathNameW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumePathName(string fileName, char[] volumePathName, uint bufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "GetVolumeInformationW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumeInformation(string rootPathName, char[]? volumeName, uint volumeNameSize, out uint serialNumber, out uint maximumComponentLength, out uint fileSystemFlags, char[]? fileSystemName, uint fileSystemNameSize);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateHardLinkW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLinkNative(string fileName, string existingFileName, IntPtr securityAttributes);
+
+    /// <summary>
+    /// Returns the root of the volume holding the path (a drive, mounted folder or share) when that volume supports
+    /// hard links, or null when it doesn't or can't be read. Two files can be hard-linked only if this matches.
+    /// </summary>
+    public static string? TryGetHardLinkVolume(string path)
+    {
+        var buffer = new char[Math.Max(path.Length + 2, 261)];
+        if (!GetVolumePathName(path, buffer, (uint)buffer.Length))
+        {
+            return null;
+        }
+
+        var root = new string(buffer, 0, Array.IndexOf(buffer, '\0') is var end and >= 0 ? end : buffer.Length);
+        if (!GetVolumeInformation(root, null, 0, out _, out _, out var flags, null, 0))
+        {
+            return null;
+        }
+
+        return (flags & FileSupportsHardLinks) != 0 ? root : null;
+    }
+
+    /// <summary>Creates <paramref name="linkPath"/> as a new hard link to <paramref name="existingPath"/>.</summary>
+    public static void CreateHardLink(string linkPath, string existingPath)
+    {
+        if (!CreateHardLinkNative(linkPath, existingPath, IntPtr.Zero))
+        {
+            throw new System.IO.IOException(new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()).Message);
+        }
+    }
+
     /// <summary>
     /// Returns an id shared by every hard link to the same file, or null when the file has only one link
     /// (or the file system can't say).

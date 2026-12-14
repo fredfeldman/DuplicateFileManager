@@ -13,6 +13,7 @@ Duplicate File Manager is a Windows WPF application for finding exact duplicate 
 - Naming protection for Whisparr, Radarr, or Sonarr managed files, using the service's naming settings and library folders. The first installed provider is picked on first run, and changing the provider re-applies protection without rescanning.
 - Configurable `config.xml` paths for all three naming-rule providers.
 - Removal to the Recycle Bin by default, or permanent deletion when chosen. Files on network or removable drives have no Recycle Bin, and the confirmation says they will be deleted permanently.
+- **Replace with hard links**: turn ticked copies into hard links to a kept copy on the same drive, so every path keeps working (useful when Radarr or Sonarr still seeds the download copy) while the space is freed. Shown only when a group has copies on one drive that supports hard links, such as NTFS.
 - Safe removal: at least one copy of each group must be kept, files that changed since the scan are left alone, failures are reported, and the list updates afterwards.
 
 ## Requirements
@@ -35,7 +36,7 @@ dotnet run --project .\DuplicateFileManager.Wpf\DuplicateFileManager.Wpf.csproj
 2. Open **Settings** if Whisparr, Radarr, or Sonarr uses a nonstandard `config.xml` location.
 3. Select **Choose folder and scan** and choose the root directory.
 4. Review the duplicate groups. The newest copy in each group is kept, and files recognized as managed by the selected provider are not selected for removal automatically. If the provider can't be reached, the scan still runs and the status line says why no files were protected.
-5. Select unwanted copies and choose **Remove selected**. After confirmation, files go to the Recycle Bin; tick **Delete permanently instead** to skip it.
+5. Select unwanted copies and choose **Remove selected**. After confirmation, files go to the Recycle Bin; tick **Delete permanently instead** to skip it. Or choose **Replace with hard links** to keep every path and still free the space.
 
 Planned features are listed in [ROADMAP.md](ROADMAP.md).
 
